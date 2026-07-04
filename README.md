@@ -1,14 +1,12 @@
 # HRMS — Human Resource Management System
 
 Role-based HR platform: authentication, employee profiles, attendance, leave &
-time-off approvals, and payroll. Requirements: `Human Resource Management System (1).pdf`.
+time-off approvals, and payroll. Requirements: `Human Resource Management System`.
 
 ## Stack
 
 Next.js 15 (App Router) · TypeScript · MySQL · Prisma · Auth.js (NextAuth v5) ·
-Tailwind CSS + shadcn/ui · Zod + React Hook Form. See [CLAUDE.md](./CLAUDE.md) for
-conventions.
-
+Tailwind CSS + shadcn/ui · Zod + React Hook Form
 ## Getting started
 
 ```bash
