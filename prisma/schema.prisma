@@ -1,0 +1,478 @@
+// HRMS — Prisma schema
+// Datasource: MySQL (8.0+). IDs use cuid(). All money fields use Decimal.
+// Free-text / URL columns use @db.Text since MySQL's default VARCHAR(191) is short.
+// Modeled to the project wireframe (Company + auto Login ID + salary components +
+// leave balances). See CLAUDE.md for conventions.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  HR
+  EMPLOYEE
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum EmploymentStatus {
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+  TERMINATED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  HALF_DAY
+  LEAVE
+}
+
+enum LeaveType {
+  PAID
+  SICK
+  UNPAID
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum PayrollStatus {
+  DRAFT
+  PROCESSED
+  PAID
+}
+
+enum TokenType {
+  PASSWORD_RESET
+}
+
+enum WageType {
+  HOURLY
+  FIXED
+}
+
+/// How a salary component's amount is derived from the wage/basic.
+enum ComputationType {
+  FIXED_AMOUNT
+  PERCENTAGE
+}
+
+/// The base a PERCENTAGE component is calculated against.
+enum ComponentBase {
+  WAGE
+  BASIC
+}
+
+// ---------------------------------------------------------------------------
+// Tenant / Company
+// ---------------------------------------------------------------------------
+
+/// A registered company (created via the sign-up page). One per deployment for
+/// now, but modeled so records are scoped by companyId.
+model Company {
+  id       String  @id @default(cuid())
+  name     String
+  /// Uppercase initials used as the Login ID prefix (e.g. "AC").
+  initials String
+  logoUrl  String? @db.Text
+
+  employees   Employee[]
+  departments Department[]
+  branches    Branch[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("companies")
+}
+
+// ---------------------------------------------------------------------------
+// Auth / Identity
+// ---------------------------------------------------------------------------
+
+/// Authentication identity. One User has exactly one Employee profile.
+/// Employees are created by HR/Admin with a system-generated temp password and
+/// mustChangePassword=true; the company's first Admin sets their own password.
+model User {
+  id                 String     @id @default(cuid())
+  email              String     @unique
+  /// System-generated Login ID (see lib/employee/login-id.ts). Also a sign-in identifier.
+  loginId            String?    @unique
+  passwordHash       String
+  role               Role       @default(EMPLOYEE)
+  status             UserStatus @default(ACTIVE)
+  /// Forces a password change on next sign-in (temp password onboarding).
+  mustChangePassword Boolean    @default(true)
+  emailVerified      DateTime?
+
+  employee Employee?
+
+  verificationTokens VerificationToken[]
+
+  // Audit trails
+  reviewedLeaveRequests LeaveRequest[]    @relation("LeaveReviewer")
+  updatedSalaries       SalaryStructure[] @relation("SalaryUpdatedBy")
+  processedPayrolls     Payroll[]         @relation("PayrollProcessedBy")
+  activityLogs          ActivityLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([role])
+  @@index([status])
+  @@map("users")
+}
+
+/// Short-lived, single-use tokens for password reset.
+model VerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String    @unique
+  type      TokenType
+  expiresAt DateTime
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@map("verification_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// Org structure
+// ---------------------------------------------------------------------------
+
+model Department {
+  id        String @id @default(cuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+
+  employees Employee[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, name])
+  @@map("departments")
+}
+
+model Branch {
+  id        String  @id @default(cuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+
+  employees Employee[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, name])
+  @@map("branches")
+}
+
+// ---------------------------------------------------------------------------
+// Employees
+// ---------------------------------------------------------------------------
+
+/// HR profile for a person. Backed 1:1 by a User for authentication.
+model Employee {
+  id        String  @id @default(cuid())
+  userId    String  @unique
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  // Personal (Personal tab)
+  firstName         String
+  lastName          String
+  phone             String?
+  personalEmail     String?
+  address           String?   @db.Text
+  profilePictureUrl String?   @db.Text
+
+  // Private Info tab
+  dateOfBirth   DateTime?
+  gender        String?
+  nationality   String?
+  maritalStatus String?
+  bankName          String?
+  bankAccountNumber String?
+  bankIfsc          String?
+
+  // Job details
+  jobTitle         String?
+  departmentId     String?
+  department       Department?      @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  branchId         String?
+  branch           Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  hireDate         DateTime?
+  /// Year + per-company serial captured at creation; feed the Login ID.
+  joinYear         Int?
+  joinSerial       Int?
+  employmentStatus EmploymentStatus @default(ACTIVE)
+
+  // Reporting line
+  managerId     String?
+  manager       Employee?  @relation("EmployeeManager", fields: [managerId], references: [id], onDelete: SetNull)
+  directReports Employee[] @relation("EmployeeManager")
+
+  // Relations
+  attendance      Attendance[]
+  leaveRequests   LeaveRequest[]
+  leaveBalances   LeaveBalance[]
+  documents       EmployeeDocument[]
+  certifications  EmployeeCertification[]
+  salaryStructure SalaryStructure?
+  payrolls        Payroll[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId])
+  @@index([departmentId])
+  @@index([branchId])
+  @@index([managerId])
+  @@index([employmentStatus])
+  @@map("employees")
+}
+
+model EmployeeDocument {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  name       String
+  type       String?
+  fileUrl    String   @db.Text
+  uploadedAt DateTime @default(now())
+
+  @@index([employeeId])
+  @@map("employee_documents")
+}
+
+model EmployeeCertification {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  name      String
+  issuer    String?
+  issueDate DateTime?
+  fileUrl   String?  @db.Text
+
+  createdAt DateTime @default(now())
+
+  @@index([employeeId])
+  @@map("employee_certifications")
+}
+
+// ---------------------------------------------------------------------------
+// Attendance
+// ---------------------------------------------------------------------------
+
+/// One row per employee per calendar day. Drives payroll payable-days.
+model Attendance {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  date     DateTime         @db.Date
+  checkIn  DateTime?
+  checkOut DateTime?
+  status   AttendanceStatus @default(PRESENT)
+  /// Worked hours, derived from check-in/out at write time.
+  workHours  Decimal?       @db.Decimal(5, 2)
+  /// Hours beyond the standard working day.
+  extraHours Decimal        @default(0) @db.Decimal(5, 2)
+  notes      String?        @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([date])
+  @@index([status])
+  @@map("attendance")
+}
+
+// ---------------------------------------------------------------------------
+// Time Off (leave)
+// ---------------------------------------------------------------------------
+
+/// Per-employee, per-type, per-year leave allocation and usage (the "24 Days
+/// Available" style balances shown on the Time Off screen).
+model LeaveBalance {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  leaveType     LeaveType
+  year          Int
+  allocatedDays Decimal   @default(0) @db.Decimal(5, 1)
+  usedDays      Decimal   @default(0) @db.Decimal(5, 1)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([employeeId, leaveType, year])
+  @@map("leave_balances")
+}
+
+model LeaveRequest {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  leaveType    LeaveType
+  startDate    DateTime    @db.Date
+  endDate      DateTime    @db.Date
+  /// Number of leave days requested (supports half-days).
+  durationDays Decimal     @db.Decimal(5, 1)
+  remarks      String?     @db.Text
+  /// Certificate/attachment (e.g. for sick leave).
+  attachmentUrl String?    @db.Text
+  status       LeaveStatus @default(PENDING)
+
+  // Review metadata (set by HR/Admin)
+  reviewedById  String?
+  reviewedBy    User?     @relation("LeaveReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewComment String?   @db.Text
+  reviewedAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([employeeId])
+  @@index([status])
+  @@index([startDate, endDate])
+  @@map("leave_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Payroll / Salary
+// ---------------------------------------------------------------------------
+
+/// Current compensation config (Salary Info tab). Admin-editable.
+model SalaryStructure {
+  id         String   @id @default(cuid())
+  employeeId String   @unique
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  currency          String   @default("INR")
+  wageType          WageType @default(FIXED)
+  /// The gross wage the components are computed from (monthly for FIXED).
+  wageAmount        Decimal  @db.Decimal(12, 2)
+  workingDaysPerWeek Int     @default(5)
+  workingHoursPerDay Decimal @default(8) @db.Decimal(4, 2)
+
+  // Statutory config
+  pfRatePercent   Decimal @default(12) @db.Decimal(5, 2)
+  professionalTax Decimal @default(0) @db.Decimal(10, 2)
+
+  components SalaryComponent[]
+
+  effectiveFrom DateTime @default(now())
+  updatedById   String?
+  updatedBy     User?    @relation("SalaryUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("salary_structures")
+}
+
+/// A single salary line (Basic, HRA, allowance, bonus...). `amount` is computed
+/// from `rate`/`computationType`/`base` and stored (see CLAUDE.md §7).
+model SalaryComponent {
+  id                String   @id @default(cuid())
+  salaryStructureId String
+  salaryStructure   SalaryStructure @relation(fields: [salaryStructureId], references: [id], onDelete: Cascade)
+
+  name            String
+  computationType ComputationType @default(PERCENTAGE)
+  /// Only meaningful for PERCENTAGE components.
+  base            ComponentBase?
+  /// Percentage (e.g. 40.00) for PERCENTAGE, or a fixed amount for FIXED_AMOUNT.
+  rate            Decimal         @db.Decimal(12, 2)
+  /// Computed monetary amount, stored.
+  amount          Decimal         @default(0) @db.Decimal(12, 2)
+  sortOrder       Int             @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([salaryStructureId])
+  @@map("salary_components")
+}
+
+/// A generated payslip for one pay period. Amounts are snapshots.
+model Payroll {
+  id         String   @id @default(cuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  periodStart DateTime @db.Date
+  periodEnd   DateTime @db.Date
+
+  currency    String  @default("INR")
+  /// Payable days from attendance (unpaid leave / missing days reduce this).
+  payableDays Decimal @db.Decimal(5, 1)
+  baseSalary  Decimal @db.Decimal(12, 2)
+  allowances  Decimal @default(0) @db.Decimal(12, 2)
+  deductions  Decimal @default(0) @db.Decimal(12, 2)
+  tax         Decimal @default(0) @db.Decimal(12, 2)
+  /// netPay = baseSalary + allowances - deductions - tax (computed at write time)
+  netPay      Decimal @db.Decimal(12, 2)
+
+  status  PayrollStatus @default(DRAFT)
+  payDate DateTime?     @db.Date
+
+  processedById String?
+  processedBy   User?   @relation("PayrollProcessedBy", fields: [processedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([employeeId, periodStart])
+  @@index([status])
+  @@map("payrolls")
+}
+
+// ---------------------------------------------------------------------------
+// Activity log (powers "recent activity / alerts")
+// ---------------------------------------------------------------------------
+
+model ActivityLog {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  action     String
+  entityType String?
+  entityId   String?
+  metadata   Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("activity_logs")
+}
